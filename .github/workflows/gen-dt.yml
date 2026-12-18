@@ -112,7 +112,7 @@ jobs:
           rm -rf output
           mkdir -p output
 
-          python -m twrpdtgen "$IMG_PATH" --output ./output --no-git --verbose
+          python -m twrpdtgen "$IMG_PATH" -o ./output
 
           echo "Generated files:"
           find output -maxdepth 6 -type f -print | sort
