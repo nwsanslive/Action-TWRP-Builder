@@ -3,10 +3,17 @@ name: Generate TWRP Device Tree
 on:
   workflow_dispatch:
     inputs:
-      image_path:
-        description: "Path to recovery.img or boot.img"
+      release_tag:
+        description: "Release tag (leave empty for latest release)"
+        required: false
+        default: ""
+      asset_pattern:
+        description: "Asset filename or glob pattern"
         required: true
         default: "recovery.img"
+
+permissions:
+  contents: read
 
 jobs:
   generate:
@@ -14,6 +21,20 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+
+      - name: Download recovery image from Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_PATTERN: ${{ inputs.asset_pattern }}
+        run: |
+          mkdir -p ./img
+          if [ -n "$RELEASE_TAG" ]; then
+            gh release download "$RELEASE_TAG" -p "$ASSET_PATTERN" -D ./img
+          else
+            gh release download -p "$ASSET_PATTERN" -D ./img
+          fi
+          ls -lh ./img
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y cpio
@@ -27,7 +48,10 @@ jobs:
         run: pip install --upgrade pip && pip install twrpdtgen
 
       - name: Generate device tree
-        run: python3 -m twrpdtgen "${{ inputs.image_path }}" -o ./output
+        run: |
+          IMG_PATH="$(find ./img -maxdepth 1 -type f | head -n 1)"
+          test -n "$IMG_PATH"
+          python3 -m twrpdtgen "$IMG_PATH" -o ./output
 
       - name: Upload device tree artifact
         uses: actions/upload-artifact@v4
