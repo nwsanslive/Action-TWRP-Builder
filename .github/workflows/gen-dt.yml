@@ -3,14 +3,22 @@ name: Generate TWRP Device Tree
 on:
   workflow_dispatch:
     inputs:
+      image_repo:
+        description: "GitHub repository containing the stock recovery image (owner/repo; blank = this repository)"
+        required: false
+        default: ""
       release_tag:
-        description: "Release tag (leave empty for latest release)"
+        description: "Release tag (blank = latest release)"
         required: false
         default: ""
       asset_pattern:
-        description: "Asset filename or glob pattern"
+        description: "Release asset filename or glob pattern"
         required: true
         default: "recovery.img"
+      direct_image_url:
+        description: "Optional direct URL to recovery.img (overrides release download)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -19,42 +27,133 @@ jobs:
   generate:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download recovery image from Releases
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          ASSET_PATTERN: ${{ inputs.asset_pattern }}
+      - name: Install extraction dependencies
         run: |
-          mkdir -p ./img
-          if [ -n "$RELEASE_TAG" ]; then
-            gh release download "$RELEASE_TAG" -p "$ASSET_PATTERN" -D ./img
-          else
-            gh release download -p "$ASSET_PATTERN" -D ./img
-          fi
-          ls -lh ./img
-
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y cpio
+          sudo apt-get update
+          sudo apt-get install -y cpio file unzip zip
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
+          cache: pip
 
       - name: Install twrpdtgen
-        run: pip install --upgrade pip && pip install twrpdtgen
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "twrpdtgen==3.0.0"
+          python -m twrpdtgen --help
+
+      - name: Download stock recovery image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_REPO_INPUT: ${{ inputs.image_repo }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_PATTERN: ${{ inputs.asset_pattern }}
+          DIRECT_IMAGE_URL: ${{ inputs.direct_image_url }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p img
+
+          if [[ -n "$DIRECT_IMAGE_URL" ]]; then
+            echo "Downloading image from the supplied URL"
+            curl --fail --location --retry 3 --retry-delay 2 \
+              "$DIRECT_IMAGE_URL" -o img/recovery.img
+          else
+            IMAGE_REPO="${IMAGE_REPO_INPUT:-$GITHUB_REPOSITORY}"
+            echo "Release repository: $IMAGE_REPO"
+            if [[ -n "$RELEASE_TAG" ]]; then
+              gh release download "$RELEASE_TAG" \
+                --repo "$IMAGE_REPO" \
+                --pattern "$ASSET_PATTERN" \
+                --dir img
+            else
+              gh release download \
+                --repo "$IMAGE_REPO" \
+                --pattern "$ASSET_PATTERN" \
+                --dir img
+            fi
+          fi
+
+          mapfile -t IMAGES < <(find img -maxdepth 1 -type f \
+            \( -iname '*.img' -o -iname '*.bin' \) -print | sort)
+
+          if [[ "${#IMAGES[@]}" -eq 0 ]]; then
+            echo "::error::No image file was downloaded. Check image_repo, release_tag and asset_pattern."
+            find img -maxdepth 2 -type f -print
+            exit 1
+          fi
+
+          if [[ "${#IMAGES[@]}" -ne 1 ]]; then
+            echo "::error::The pattern matched ${#IMAGES[@]} image files. Use a narrower asset_pattern so exactly one image is selected."
+            printf '%s\n' "${IMAGES[@]}"
+            exit 1
+          fi
+
+          IMG_PATH="${IMAGES[0]}"
+          if [[ ! -s "$IMG_PATH" ]]; then
+            echo "::error::Downloaded image is empty."
+            exit 1
+          fi
+
+          echo "IMG_PATH=$IMG_PATH" >> "$GITHUB_ENV"
+          echo "Selected image: $IMG_PATH"
+          ls -lh "$IMG_PATH"
+          file "$IMG_PATH" | tee img/image-file-type.txt
+          sha256sum "$IMG_PATH" | tee img/image-sha256.txt
 
       - name: Generate device tree
+        shell: bash
         run: |
-          IMG_PATH="$(find ./img -maxdepth 1 -type f | head -n 1)"
-          test -n "$IMG_PATH"
-          python3 -m twrpdtgen "$IMG_PATH" -o ./output
+          set -Eeuo pipefail
+          rm -rf output
+          mkdir -p output
 
-      - name: Upload device tree artifact
+          python -m twrpdtgen "$IMG_PATH" --output ./output --no-git --verbose
+
+          echo "Generated files:"
+          find output -maxdepth 6 -type f -print | sort
+
+          if ! find output -type f \( -name "BoardConfig.mk" -o -name "AndroidProducts.mk" \) | grep -q .; then
+            echo "::error::The generator completed but no recognizable device-tree makefiles were produced."
+            exit 1
+          fi
+
+      - name: Create generation report and archive
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Workflow run: $GITHUB_RUN_ID"
+            echo "Commit: $GITHUB_SHA"
+            echo "Image: ${IMG_PATH:-not selected}"
+            echo
+            echo "Generated tree files:"
+            if [[ -d output ]]; then
+              find output -type f -print | sort
+            fi
+          } > generation-info.txt
+
+          if [[ -d output ]] && find output -type f -print -quit | grep -q .; then
+            zip -qr twrp-device-tree.zip output
+          fi
+
+      - name: Upload generated device tree
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: twrp-device-tree
-          path: ./output
+          name: twrp-device-tree-${{ github.run_number }}
+          path: |
+            output/
+            twrp-device-tree.zip
+            generation-info.txt
+            img/image-file-type.txt
+            img/image-sha256.txt
+          if-no-files-found: warn
+          compression-level: 6
+          retention-days: 14
